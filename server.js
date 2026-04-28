@@ -1,0 +1,671 @@
+// Cargar variables de entorno desde .env (npm install dotenv si no está)
+try { require('dotenv').config(); } catch (e) { /* dotenv opcional */ }
+
+// server.js
+// === Solo APIs y servidor Express ===
+
+const cors = require('cors');
+const express = require('express');
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+const fs = require('fs');
+const path = require('path');
+const axios = require('axios');
+const mime = require('mime-types');
+const { promisify } = require('util');
+const stream = require('stream');
+
+// === URL del sistema PHP — configurable por entorno ===
+// Local:       APP_URL=http://localhost/whatsflash  (default)
+// Producción:  NODE_ENV=production APP_URL=https://whatsflash.com node server.js
+const url_sistema = process.env.APP_URL || 'http://localhost/whatsflash';
+const endpoint = process.env.WSP_ENDPOINT || '/dev/wspguibis/system_gtp';
+const endpoint_salida = process.env.WSP_ENDPOINT_OUT || '/dev/wspguibis/system_gtp_salientes';
+
+// 1) importar módulos propios
+const registerEnvioMasivo = require('./envio_masivo');
+const {
+  initWhatsapp,
+  createSession,
+  sessions,
+  loadExistingSessions,
+  closeSessionFull,
+  closeSessionPrev,
+  closeAllSessions,
+  // === Opción B: store personalizado ===
+  getContacts,
+  getAllChats,
+  getChatByNumber
+} = require('./whatsapp');
+
+// Iniciar configuración para whatsapp.js
+initWhatsapp({ url_sistema, endpoint, endpoint_salida });
+
+// Middlewares
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true }));
+app.use(cors());
+
+// 2) registrar tu worker de campañas
+registerEnvioMasivo(app, {
+  urlSistema: url_sistema,
+  scanIntervalMs: 10000,
+  baseDir: path.join(__dirname, 'campanas')
+});
+
+// ===== Helpers locales =====
+function timeoutPromise(promise, ms) {
+  const timeout = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error('Tiempo agotado')), ms)
+  );
+  return Promise.race([promise, timeout]);
+}
+
+// ===== Rutas de sesión =====
+app.post('/reset-session-prev', async (req, res) => {
+  const { sessionId } = req.body;
+  if (!sessionId) return res.status(400).send('El sessionId es requerido.');
+
+  if (sessions[sessionId]) {
+    return res.status(400).json({
+      success: false,
+      message: 'Esta sesión ya está activa o se ha vuelto a activar.',
+      sessionId
+    });
+  }
+
+  await createSession(sessionId);
+  res.json({ message: 'Sesión iniciada. Escanea el QR en GET /get-qr/:sessionId' });
+});
+
+app.post('/close-session-full', async (req, res) => {
+  const { sessionId } = req.body;
+  if (!sessionId) return res.status(400).json({ success: false, message: 'El sessionId es requerido.' });
+
+  if (!sessions[sessionId]) {
+    return res.status(404).json({ success: false, message: 'La sesión no existe.', sessionId });
+  }
+
+  try {
+    await closeSessionFull(sessionId);
+    return res.json({ success: true, message: `Sesión ${sessionId} cerrada correctamente.` });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ success: false, message: `Error al cerrar la sesión ${sessionId}`, error: e.message });
+  }
+});
+
+app.get('/get-qr/:sessionId', (req, res) => {
+  const { sessionId } = req.params;
+  const qrCodePath = path.join(__dirname, 'qrcodes', `${sessionId}.png`);
+  if (fs.existsSync(qrCodePath)) return res.sendFile(qrCodePath);
+  res.status(404).send('QR no encontrado. Inicia la sesión primero.');
+});
+
+app.post('/start-session', async (req, res) => {
+  const { sessionId } = req.body;
+  if (!sessionId) return res.status(400).json({ success: false, message: 'Falta el sessionId.' });
+
+  const sessionDirPath = path.join(__dirname, 'sessions', sessionId);
+
+  if (sessions[sessionId]) {
+    return res.status(400).json({ success: false, message: `La sesión ${sessionId} ya está activa.` });
+  }
+  if (fs.existsSync(sessionDirPath) && fs.readdirSync(sessionDirPath).length > 0) {
+    return res.status(400).json({
+      success: false,
+      message: `La sesión ${sessionId} ya fue iniciada previamente. Ciérrala antes de reiniciar.`
+    });
+  }
+
+  try {
+    await createSession(sessionId);
+    res.json({ success: true, message: `Sesión ${sessionId} iniciada correctamente.` });
+  } catch (e) {
+    console.error('Error al crear la sesión:', e);
+    res.status(500).json({ success: false, message: 'Error al iniciar la sesión.' });
+  }
+});
+
+app.post('/close-session-prev', (req, res) => {
+  const { sessionId } = req.body;
+  if (!sessionId) return res.status(400).send('El sessionId es requerido.');
+  if (!sessions[sessionId]) return res.status(404).json({ error: 'Sesión no encontrada.' });
+
+  closeSessionPrev(sessionId);
+  res.json({ message: `Sesión ${sessionId} cerrada y eliminada correctamente.` });
+});
+
+app.post('/close-all-sessions', (req, res) => {
+  closeAllSessions();
+  res.json({ message: 'Todas las sesiones cerradas y archivos eliminados correctamente.' });
+});
+
+// =====================
+// Helpers / lógica común
+// =====================
+async function checkWhatsAppNumber({ sessionId, number }) {
+  if (!sessionId || !number) {
+    return {
+      status: 400,
+      body: { ok: false, message: 'sessionId y number son requeridos' }
+    };
+  }
+
+  // solo dígitos, 8 a 15 (E.164 típico)
+  if (!/^\d{8,15}$/.test(String(number))) {
+    return {
+      status: 422,
+      body: {
+        ok: false,
+        message: 'Formato inválido. Use solo dígitos, ej: 593998855160'
+      }
+    };
+  }
+
+  const sock = sessions[sessionId];
+  if (!sock) {
+    return {
+      status: 404,
+      body: { ok: false, message: 'Sesión no encontrada' }
+    };
+  }
+
+  // Verifica que la sesión esté activa (QR escaneado)
+  const sessionDirPath = path.join(__dirname, 'sessions', sessionId);
+  if (!fs.existsSync(sessionDirPath) || !fs.readdirSync(sessionDirPath).length) {
+    return {
+      status: 400,
+      body: { ok: false, message: 'La sesión no está activa (QR no escaneado)' }
+    };
+  }
+
+  const jid = `${number}@s.whatsapp.net`;
+
+  // Consulta real a WhatsApp
+  const result = await timeoutPromise(sock.onWhatsApp(jid), 10000); // 10s timeout para no colgar el servidor
+
+  const exists = Array.isArray(result) && result[0]?.exists === true;
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      number: String(number),
+      jid,
+      exists
+    }
+  };
+}
+
+// =====================
+// Endpoint: /check-whatsapp
+// =====================
+app.post('/check-whatsapp', async (req, res) => {
+  try {
+    const { sessionId, number } = req.body || {};
+
+    const out = await checkWhatsAppNumber({ sessionId, number });
+    return res.status(out.status).json(out.body);
+
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      message: 'Error al verificar número',
+      error: err?.message || String(err)
+    });
+  }
+});
+
+// =====================
+// Endpoint: /check-session
+// =====================
+app.post('/check-session', async (req, res) => {
+  try {
+    const { sessionId } = req.body || {};
+    if (!sessionId) {
+      return res.status(400).json({ error: 'El sessionId es requerido.' });
+    }
+
+    const session = sessions[sessionId];
+    if (!session) {
+      return res.status(404).json({ error: 'Sesión no encontrada en la memoria.' });
+    }
+
+    const sessionDirPath = path.join(__dirname, 'sessions', sessionId);
+    if (!fs.existsSync(sessionDirPath)) {
+      return res.status(404).json({ error: 'Sesión no encontrada en la carpeta de sesiones.' });
+    }
+
+    const filesInSessionDir = fs.readdirSync(sessionDirPath);
+    if (!filesInSessionDir.length) {
+      return res.status(200).json({
+        sessionId,
+        status: 'inactiva',
+        message: 'La sesión no ha sido completada (no se ha escaneado el QR).'
+      });
+    }
+
+    // ✅ Validación extra sin fetch (mismo servidor)
+    const numberEstatico = '593998855160';
+
+    let validacionExtra = null;
+    let validacionExtraError = null;
+
+    try {
+      const out = await checkWhatsAppNumber({ sessionId, number: numberEstatico });
+
+      // Solo tomamos exists si fue OK real
+      if (out.status === 200 && out.body && typeof out.body.exists === 'boolean') {
+        validacionExtra = out.body.exists;
+      } else {
+        validacionExtra = null;
+        validacionExtraError = out.body?.message || `Error validando (status ${out.status})`;
+      }
+    } catch (e) {
+      validacionExtra = null;
+      validacionExtraError = e?.message || 'Error consultando checkWhatsAppNumber';
+    }
+
+    const respuesta = {
+      sessionId,
+      status: 'activa',
+      message: 'La sesión está completa.',
+      validacionExtra
+    };
+
+    if (validacionExtra === null && validacionExtraError) {
+      respuesta.validacionExtraError = validacionExtraError;
+    }
+
+    return res.json(respuesta);
+
+  } catch (err) {
+    return res.status(500).json({
+      error: 'Error interno en /check-session',
+      detail: err?.message || String(err)
+    });
+  }
+});
+
+
+
+// ===== Envíos y consultas =====
+app.post('/send-message', async (req, res) => {
+  const { sessionId, to, message, mediaUrl } = req.body;
+  console.log(`[${new Date().toISOString()}] POST /send-message | session=${sessionId} | to=${to} | msg=${message?.substring(0,20)}...`);
+  if (!sessionId || !to || (!message && !mediaUrl)) {
+    return res.status(400).json({ error: true, message: 'sessionId, to y (message o mediaUrl) son requeridos.' });
+  }
+
+  const session = sessions[sessionId];
+  if (!session) return res.status(404).json({ error: 'Sesión no encontrada en la memoria.' });
+
+  // Helper para formatear el JID (soporta números normales y LIDs)
+  const formatJid = (target) => {
+    if (target.includes('@')) return target; // Ya es un JID completo
+    return `${target}@s.whatsapp.net`;
+  };
+
+  const jid = formatJid(to);
+
+  try {
+    const sessionDirPath = path.join(__dirname, 'sessions', sessionId);
+    if (!fs.existsSync(sessionDirPath)) return res.status(404).json({ error: 'Sesión no encontrada en la carpeta de sesiones.' });
+    const filesInSessionDir = fs.readdirSync(sessionDirPath);
+    if (!filesInSessionDir.length) return res.status(400).json({ error: 'La sesión no ha sido completada (no se ha escaneado el QR).' });
+
+    // 1. Recolectar URLs a enviar
+    const urlRegex = /(https?:\/\/[^\s]+\.(jpg|jpeg|png|gif|pdf|mp4|docx|xlsx|zip|xml))/ig;
+    let urlMatches = message ? message.match(urlRegex) || [] : [];
+    
+    // Agregar la mediaUrl explícita si existe y no está ya en la lista
+    if (mediaUrl && !urlMatches.includes(mediaUrl)) {
+        urlMatches.push(mediaUrl);
+    }
+
+    const textWithoutUrls = message ? message.replace(urlRegex, '').trim() : '';
+    let textUsedAsCaption = false;
+
+    if (urlMatches.length) {
+      for (const fileUrl of urlMatches) {
+        const fileName = path.basename(decodeURIComponent(fileUrl)); // decode para manejar espacios si vienen codificados
+        const filePath = path.join(__dirname, 'files', fileName);
+
+        if (!fs.existsSync(filePath)) {
+          try {
+            const response = await axios({ url: fileUrl, method: 'GET', responseType: 'stream' });
+            const writer = fs.createWriteStream(filePath);
+            response.data.pipe(writer);
+            await new Promise((resolve, reject) => {
+              writer.on('finish', resolve);
+              writer.on('error', reject);
+            });
+            console.log(`Archivo descargado: ${filePath}`);
+          } catch (downloadError) {
+            console.error(`Error descargando ${fileUrl}:`, downloadError.message);
+            continue; // Saltar este archivo si falla la descarga
+          }
+        }
+
+        const fileBuffer = fs.readFileSync(filePath);
+        const mimeType = mime.lookup(filePath) || 'application/octet-stream';
+
+        if (mimeType.startsWith('image/')) {
+          await session.sendMessage(jid, {
+            image: fileBuffer,
+            caption: !textUsedAsCaption && textWithoutUrls ? textWithoutUrls : null
+          });
+          textUsedAsCaption = true;
+        } else if (mimeType.startsWith('video/')) {
+          await session.sendMessage(jid, {
+            video: fileBuffer,
+            caption: !textUsedAsCaption && textWithoutUrls ? textWithoutUrls : null
+          });
+          textUsedAsCaption = true;
+        } else {
+          await session.sendMessage(jid, {
+            document: fileBuffer,
+            mimetype: mimeType,
+            fileName
+          });
+        }
+      }
+    }
+
+    if (!textUsedAsCaption && textWithoutUrls) {
+      await session.sendMessage(jid, { text: textWithoutUrls });
+    }
+
+    res.json({ message: 'Mensaje enviado correctamente.' });
+  } catch (err) {
+    res.status(500).json({ error: true, message: 'Error al enviar el mensaje: ' + err.message });
+  }
+});
+
+// ====== Store personalizado: contactos y chats (Opción B) ======
+app.post('/get-contacts', (req, res) => {
+  const { sessionId } = req.body;
+  if (!sessionId) return res.status(400).json({ error: 'sessionId requerido' });
+
+  const session = sessions[sessionId];
+  if (!session) return res.status(404).json({ error: 'Sesión no encontrada en memoria' });
+
+  const list = getContacts(sessionId) || [];
+  return res.json({ ok: true, count: list.length, contacts: list });
+});
+
+app.post('/get-all-chats', (req, res) => {
+  const { sessionId } = req.body;
+  if (!sessionId) return res.status(400).json({ error: 'sessionId requerido' });
+
+  const session = sessions[sessionId];
+  if (!session) return res.status(404).json({ error: 'Sesión no encontrada en memoria' });
+
+  const list = getAllChats(sessionId) || [];
+  return res.json({ ok: true, count: list.length, chats: list });
+});
+
+app.post('/get-chat-by-number', (req, res) => {
+  const { sessionId, number } = req.body; // number puede ser 09xxxxxxxx, +593..., o un JID
+  if (!sessionId || !number) {
+    return res.status(400).json({ error: 'sessionId y number son requeridos' });
+  }
+
+  const session = sessions[sessionId];
+  if (!session) return res.status(404).json({ error: 'Sesión no encontrada en memoria' });
+
+  const item = getChatByNumber(sessionId, number);
+  if (!item) return res.status(404).json({ ok: false, message: 'No se encontró chat/contacto para ese número' });
+
+  return res.json({ ok: true, chat: item });
+});
+
+// ===== Archivos utilitarios =====
+app.post('/download-file', async (req, res) => {
+  const { fileUrl } = req.body;
+  if (!fileUrl) return res.status(400).json({ success: false, message: 'Falta la URL del archivo.' });
+
+  try {
+    const fileName = path.basename(fileUrl);
+    const filePath = path.join(__dirname, 'files', fileName);
+    const writer = fs.createWriteStream(filePath);
+    const response = await axios({ method: 'get', url: fileUrl, responseType: 'stream' });
+    response.data.pipe(writer);
+    const finished = promisify(stream.finished);
+    await finished(writer);
+    return res.json({ success: true, message: 'Archivo descargado con éxito.', fileName });
+  } catch (e) {
+    console.error('Error al descargar:', e.message);
+    return res.status(500).json({ success: false, message: 'Error al descargar el archivo.' });
+  }
+});
+
+app.post('/check-file', (req, res) => {
+  const { fileName } = req.body;
+  if (!fileName) return res.status(400).json({ success: false, message: 'Falta el nombre del archivo.' });
+
+  const filePath = path.join(__dirname, 'files', fileName);
+  fs.stat(filePath, (err, stats) => {
+    if (err) {
+      if (err.code === 'ENOENT') return res.status(404).json({ success: false, message: 'El archivo no existe.' });
+      console.error(err);
+      return res.status(500).json({ success: false, message: 'Error al verificar el archivo.' });
+    }
+    return res.json({
+      success: true,
+      message: 'El archivo existe.',
+      fileName,
+      size: stats.size,
+      createdAt: stats.birthtime,
+      modifiedAt: stats.mtime
+    });
+  });
+});
+
+app.post('/clear-files', (req, res) => {
+  const dirPath = path.join(__dirname, 'files');
+  if (!fs.existsSync(dirPath)) return res.status(404).json({ success: false, message: 'La carpeta "files" no existe.' });
+
+  const deleteFolderContents = (folderPath) => {
+    const files = fs.readdirSync(folderPath);
+    for (const file of files) {
+      const fp = path.join(folderPath, file);
+      const stat = fs.statSync(fp);
+      if (stat.isDirectory()) {
+        deleteFolderContents(fp);
+        fs.rmdirSync(fp);
+      } else {
+        fs.unlinkSync(fp);
+      }
+    }
+  };
+
+  try {
+    deleteFolderContents(dirPath);
+    res.json({ success: true, message: 'Contenido de "files" eliminado.' });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ success: false, message: 'Error al limpiar "files".' });
+  }
+});
+
+app.post('/delete-file', (req, res) => {
+  const { fileName } = req.body;
+  if (!fileName) return res.status(400).json({ success: false, message: 'Falta el nombre del archivo.' });
+
+  const filePath = path.join(__dirname, 'files', fileName);
+  fs.unlink(filePath, (err) => {
+    if (err) {
+      if (err.code === 'ENOENT') return res.status(404).json({ success: false, message: 'El archivo no existe.' });
+      console.error(err);
+      return res.status(500).json({ success: false, message: 'Error al eliminar el archivo.' });
+    }
+    res.json({ success: true, message: 'Archivo eliminado con éxito.' });
+  });
+});
+
+// Cancela una campaña por modo_tiempo + id (cambia estado_campana → "cancelado")
+app.post('/campana/estado', (req, res) => {
+  try {
+    const { modo_tiempo, id } = req.body || {};
+    if (!modo_tiempo || !id) {
+      return res.status(400).json({ ok: false, message: 'Faltan modo_tiempo e id.' });
+    }
+
+    const modo = String(modo_tiempo).toLowerCase();
+    if (!['en_tiempo_real', 'diferido'].includes(modo)) {
+      return res.status(400).json({ ok: false, message: 'modo_tiempo inválido (en_tiempo_real | diferido).' });
+    }
+
+    const baseDir = path.join(process.cwd(), 'campanas');
+    const folder = (modo === 'en_tiempo_real') ? 'en_tiempo_real' : 'diferido';
+    const filePath = path.join(baseDir, folder, `${id}.json`);
+
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ ok: false, message: 'Campaña no encontrada.' });
+    }
+
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+      return res.status(422).json({ ok: false, message: 'JSON de campaña inválido.' });
+    }
+
+    const actual = String(data.estado_campana || '').toLowerCase();
+    if (actual === 'finalizada') {
+      return res.status(409).json({ ok: false, message: 'La campaña ya está finalizada.' });
+    }
+
+    // Cambiamos a "cancelado"
+    data.estado_campana = 'cancelado';
+    data.updated_at = new Date().toISOString();
+    data.cancelado_at = data.cancelado_at || data.updated_at;
+
+    // Guardado atómico: escribe a .tmp y renombra
+    const tmp = filePath + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmp, filePath);
+
+    return res.json({
+      ok: true,
+      message: 'Campaña cancelada.',
+      resumen: {
+        id: data?.campana?.id ?? id,
+        modo_tiempo: modo,
+        archivo: `/campanas/${folder}/${id}.json`,
+        estado_campana: data.estado_campana
+      }
+    });
+  } catch (e) {
+    console.error('Error en /campana/estado:', e?.message || e);
+    return res.status(500).json({ ok: false, message: 'Error al cancelar la campaña.' });
+  }
+});
+
+
+
+
+// ===== Exportar / Importar Sesión =====
+
+// GET /export-session/:sessionId → Descarga un ZIP con los archivos de la sesión
+app.get('/export-session/:sessionId', (req, res) => {
+  const { sessionId } = req.params;
+  const sessionDirPath = path.join(__dirname, 'sessions', sessionId);
+
+  if (!fs.existsSync(sessionDirPath)) {
+    return res.status(404).json({ success: false, message: 'Sesión no encontrada.' });
+  }
+
+  const files = fs.readdirSync(sessionDirPath, { recursive: true });
+  if (!files.length) {
+    return res.status(400).json({ success: false, message: 'La sesión no tiene archivos (QR no escaneado).' });
+  }
+
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename="sesion_${sessionId}.zip"`);
+
+  // Intentar usar archiver si está disponible, si no usar fallback manual
+  try {
+    const archiver = require('archiver');
+    const archive = archiver('zip', { zlib: { level: 9 } });
+    archive.on('error', (err) => {
+      console.error('Error al crear ZIP:', err);
+      if (!res.headersSent) res.status(500).json({ success: false, message: 'Error al comprimir.' });
+    });
+    archive.pipe(res);
+    archive.directory(sessionDirPath, false);
+    archive.finalize();
+  } catch (e) {
+    // Fallback: ZIP manual con solo los archivos de primer nivel
+    console.error('archiver no disponible, usando fallback:', e.message);
+    const JSZip = require('jszip');
+    const zip = new JSZip();
+
+    const addFiles = (dir, zipFolder) => {
+      fs.readdirSync(dir).forEach(file => {
+        const fullPath = path.join(dir, file);
+        const stat = fs.statSync(fullPath);
+        if (stat.isDirectory()) {
+          addFiles(fullPath, zipFolder.folder(file));
+        } else {
+          zip.file(file, fs.readFileSync(fullPath));
+        }
+      });
+    };
+
+    addFiles(sessionDirPath, zip.folder(sessionId));
+    zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }).then(buffer => {
+      res.send(buffer);
+    }).catch(err => {
+      res.status(500).json({ success: false, message: 'Error al exportar: ' + err.message });
+    });
+  }
+});
+
+// POST /restore-session → Restaura una sesión a partir de archivos subidos
+// El cliente envía un JSON con { sessionId, files: [{name, base64}] }
+app.post('/restore-session', async (req, res) => {
+  const { sessionId, files } = req.body;
+  if (!sessionId || !files || !Array.isArray(files)) {
+    return res.status(400).json({ success: false, message: 'Faltan sessionId y files (array base64).' });
+  }
+
+  const sessionDirPath = path.join(__dirname, 'sessions', sessionId);
+
+  try {
+    if (!fs.existsSync(sessionDirPath)) fs.mkdirSync(sessionDirPath, { recursive: true });
+
+    for (const f of files) {
+      if (!f.name || !f.base64) continue;
+      const safeName = path.basename(f.name); // Prevenir path traversal
+      const filePath = path.join(sessionDirPath, safeName);
+      fs.writeFileSync(filePath, Buffer.from(f.base64, 'base64'));
+    }
+
+    // Intentar cargar la sesión restaurada
+    await createSession(sessionId);
+
+    return res.json({
+      success: true,
+      message: `Sesión ${sessionId} restaurada y cargada. Verifica el estado con /check-session.`
+    });
+  } catch (e) {
+    console.error('Error restaurando sesión:', e);
+    return res.status(500).json({ success: false, message: 'Error al restaurar: ' + e.message });
+  }
+});
+
+// ===== Estáticos =====
+app.use('/qrcodes', express.static(path.join(__dirname, 'qrcodes')));
+app.use('/files', express.static(path.join(__dirname, 'files')));
+
+
+// ===== Arranque =====
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Servidor ejecutándose en el puerto ${PORT}`);
+  loadExistingSessions(); // no-await
+  console.log('Iniciando carga de sesiones existentes...');
+});
